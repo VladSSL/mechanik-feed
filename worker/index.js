@@ -6,16 +6,26 @@ const ttl=365*24*60*60
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow, noarchive'}
 const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}})
 const err=(msg,status=400)=>json({error:msg},status)
-const getKey=r=>r.headers.get('cookie')?.match(/(?:^|;\s*)__Host-mechanik=([a-f0-9]{32})(?:;|$)/)?.[1]
+const pagesOrigin='https://vladssl.github.io'
+const pagesRequest=r=>r.headers.get('origin')===pagesOrigin
+// Pages is a separate origin. Never use a Sites cookie or an author session there.
+const getKey=r=>pagesRequest(r)
+ ?r.headers.get('authorization')?.match(/^Bearer ([a-f0-9]{32})$/)?.[1]
+ :r.headers.get('cookie')?.match(/(?:^|;\s*)__Host-mechanik=([a-f0-9]{32})(?:;|$)/)?.[1]
 const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')
 const digest=async str=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(str))))
 function setKey(key){return {'Set-Cookie':cookie+'='+key+'; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age='+(key?ttl:0)}}
+function session(req,user,key){
+ if(pagesRequest(req))return json(key?{...user,code:key}:user)
+ return json(user,200,setKey(key))
+}
 async function member(r,db){
  const key=getKey(r)
  if(!key)return null
  return db.prepare('SELECT id,name FROM people WHERE secret=?').bind(await digest(key)).first()
 }
 function editor(r,env){
+ if(pagesRequest(r))return false
  const mail=r.headers.get('oai-authenticated-user-email')
  return !!env.EDITOR_EMAIL && !!r.headers.get('oai-authenticated-user-id') && mail?.toLowerCase()===env.EDITOR_EMAIL.toLowerCase()
 }
@@ -30,8 +40,27 @@ async function snapshot(req,env){
  return json({me:me||{id:null,name:null},editor:!!editor(req,env),people:users.results,likes:votes.results,clips:[...more.results,...clips]})
 }
 function properWrite(req){
+ if(pagesRequest(req))return true
  const url=new URL(req.url),origin=req.headers.get('origin')
  return origin===url.origin && !['cross-site','same-site'].includes(req.headers.get('sec-fetch-site'))
+}
+async function serveApi(req,env,path){
+ const origin=req.headers.get('origin')
+ if(!pagesRequest(req)){
+  if(origin&&origin!==new URL(req.url).origin)return err('Недоступный источник запроса',403)
+  return votes(req,env,path)
+ }
+ if(!/^\/api\/(?:state|profile|restore|logout|code|like\/[a-z0-9-]{1,60})$/.test(path))return err('Доступ запрещён',403)
+ const response=req.method==='OPTIONS'
+  ?new Response(null,{status:204,headers:{
+    'Access-Control-Allow-Methods':'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Headers':'Authorization, Content-Type',
+    'Access-Control-Max-Age':'600'
+  }})
+  :await votes(req,env,path)
+ response.headers.set('Access-Control-Allow-Origin',pagesOrigin)
+ response.headers.set('Vary','Origin')
+ return response
 }
 async function votes(req,env,path){
  const db=env.DB
@@ -46,13 +75,13 @@ async function votes(req,env,path){
  const body=await req.json().catch(()=>null)
  if(!body || typeof body!=='object')return err('Не удалось прочитать запрос')
  if(req.method==='POST'){
-  if(path==='/api/logout')return json({ok:true},200,setKey(''))
+  if(path==='/api/logout')return session(req,{ok:true},'')
   if(path==='/api/restore'){
    const key=String(body.code||'').toLowerCase().replace(/[\s-]/g,'')
    if(!/^[a-f0-9]{32}$/.test(key))return err('Проверь код профиля')
    const user=await db.prepare('SELECT id,name FROM people WHERE secret=?').bind(await digest(key)).first()
    if(!user)return err('Профиль не найден',404)
-   return json(user,200,setKey(key))
+   return session(req,user,key)
   }
   if(path==='/api/profile'){
    const name=typeof body.name==='string'?body.name.normalize('NFKC').trim().replace(/\s+/g,' '):''
@@ -62,7 +91,7 @@ async function votes(req,env,path){
     ?db.prepare('UPDATE OR IGNORE people SET name=?,normalized=? WHERE id=?').bind(name,norm,id)
     :db.prepare('INSERT OR IGNORE INTO people(id,name,normalized,secret,created) VALUES(?,?,?,?,?)').bind(id,name,norm,await digest(key),Date.now())
    if(!(await query.run()).meta.changes)return err('Это имя уже занято. Добавь фамилию или войди по коду.',409)
-   return json({id,name},200,setKey(key))
+   return session(req,{id,name},key)
   }
  }
  if(path.startsWith('/api/like/') && req.method==='PUT'){
@@ -112,7 +141,7 @@ export default {async fetch(req,env){
  try{
   if(path==='/'||path==='/index.html')return new Response(page,{headers:{...headers,'Content-Type':'text/html; charset=utf-8','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'"}})
   if(path==='/robots.txt')return new Response('User-agent: *\nDisallow: /\n')
-  if(path.startsWith('/api/'))return await votes(req,env,path)
+  if(path.startsWith('/api/'))return await serveApi(req,env,path)
   if(path.startsWith('/media/')&&['GET','HEAD'].includes(req.method))return await media(req,env,path)
   return new Response(null,{status:404})
  }catch(e){console.error('Feed error',path,e.name,e.message?.slice(0,120));return err('Сервер временно недоступен. Попробуй ещё раз.',503)}

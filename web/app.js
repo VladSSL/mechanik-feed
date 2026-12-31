@@ -1,4 +1,14 @@
 const $=id=>document.getElementById(id)
+// Only the exported Pages document has this marker. Sites uses its own HttpOnly cookie.
+const pages=document.querySelector('meta[name="mechanik-pages"]')!==null
+const backend=pages?'https://mechanik-feed.mechanic-tea-7150.chatgpt.site':''
+const profileStore='mechanik-feed.viewer.v1'
+let viewerKey='',offline=false
+if(pages)try{viewerKey=localStorage.getItem(profileStore)||''}catch{}
+function remember(key){
+ viewerKey=key
+ try{if(key)localStorage.setItem(profileStore,key);else localStorage.removeItem(profileStore)}catch{}
+}
 const movie=$('movie'),seek=$('seek'),modal=$('modal'),content=$('content')
 const icon=s=>'<svg aria-hidden="true"><use href="#'+s+'"/></svg>'
 const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
@@ -10,8 +20,8 @@ let db={me:{},likes:[],people:[],clips:[]}, index=0, desired=true, current=null,
 const byId=id=>db.clips.find(c=>c.id===id)
 const votes=id=>db.likes.filter(l=>l.clip===id)
 const voted=id=>votes(id).some(l=>l.person===db.me.id)
-const urlFor=c=>location.origin+'/?v='+encodeURIComponent(c.id)
-const media=(c,ext='mp4')=>'/media/'+c.id+'.'+(ext==='webp'&&c.id.startsWith('new-')?'jpg':ext)
+const urlFor=c=>new URL('./?v='+encodeURIComponent(c.id),location.href).href
+const media=(c,ext='mp4')=>(c.id.startsWith('new-')?backend+'/media/':'./media/')+c.id+'.'+(ext==='webp'&&c.id.startsWith('new-')?'jpg':ext)
 const personVotes=id=>db.likes.filter(l=>l.person===id)
 const avatar=name=>'<span class="avatar">'+esc(name[0].toUpperCase())+'</span>'
 const amt=n=>'<span class="amount">'+icon('heart')+n+'</span>'
@@ -24,9 +34,15 @@ function alertUser(msg){
 }
 async function api(path,body,method=body?'POST':'GET'){
  const form=body instanceof FormData
- const res=await fetch('/api/'+path,{method,body:form?body:JSON.stringify(body),headers:!body||form?{}:{'Content-Type':'application/json'},cache:'no-store'})
+ const headers=!body||form?{}:{'Content-Type':'application/json'}
+ if(pages&&viewerKey)headers.Authorization='Bearer '+viewerKey
+ const res=await fetch(backend+'/api/'+path,{method,body:form?body:JSON.stringify(body),headers,
+  credentials:pages?'omit':'same-origin',cache:'no-store',redirect:'error',
+  signal:path==='state'&&AbortSignal.timeout?AbortSignal.timeout(10000):undefined})
  const result=await res.json().catch(()=>null)
  if(!res.ok||!result)throw new Error(result?.error||'Нет связи с сервером')
+ if(pages&&(path==='profile'||path==='restore'))remember(result.code)
+ if(pages&&path==='logout')remember('')
  return result
 }
 function controls(){
@@ -43,7 +59,7 @@ function numbers(){
  $('number').textContent=(index+1)+' / '+db.clips.length
  $('like').setAttribute('aria-pressed',voted(current.id))
  label($('like'),voted(current.id)?'Снять лайк':'Нравится')
- $('count').textContent=votes(current.id).length
+ $('count').textContent=offline?'—':votes(current.id).length
  $('prev').disabled=index<=0;$('next').disabled=index>=db.clips.length-1
  $('name').textContent=db.me.name||'Мой профиль'
  label(document.querySelector('.profile'),db.me.name||'Мой профиль')
@@ -104,6 +120,7 @@ async function sync(start=false){
  const seq=++generation
  const state=await api('state')
  if(seq!==generation)return
+ if(offline){offline=false;alertUser('Связь восстановлена')}
  const changed=JSON.stringify(state)!==JSON.stringify(db)
  db=state
  if(start||!current){
@@ -139,6 +156,7 @@ function burst(){
 }
 async function like(onlyAdd=false){
  if(!current||waiting)return
+ if(offline)return reconnect()
  if(!db.me.id){pendingLike=true;return openPanel('profile')}
  const id=current.id,add=!voted(id)
  if(onlyAdd&&!add){burst();return}
@@ -157,6 +175,7 @@ const tabs=type=>'<div class="tabs">'+button('stats','Ролики',type==='stat
 let selected
 function openPanel(cmd,id){
  if(!current)return
+ if(offline&&['profile','stats','voters','people','personal','all'].includes(cmd))return reconnect()
  if(cmd==='all'){
   return popup(cmd,'Все ролики','<div class="wall">'+db.clips.map(c=>'<button class="tile '+(current.id===c.id?'active':'')+'" data-cmd="go" data-id="'+c.id+'"><img src="'+media(c,'webp')+'" alt=""><span>'+esc(c.title)+amt(votes(c.id).length)+'</span></button>').join('')+'</div>',true)
  }
@@ -177,7 +196,7 @@ function openPanel(cmd,id){
  }
  if(cmd==='profile'||cmd==='restore'){
   const me=db.me,restore=cmd==='restore'
-  const admin=db.editor?button('upload',icon('plus')+'Добавить ролик','ghost'):'<a class="alt" target="_top" href="/signin-with-chatgpt?return_to=/">Вход для автора</a>'
+  const admin=db.editor?button('upload',icon('plus')+'Добавить ролик','ghost'):'<a class="alt" target="_top" href="'+backend+'/signin-with-chatgpt?return_to=/">Вход для автора</a>'
   popup(cmd,restore?'Войти по коду':me.id?'Мой профиль':pendingLike?'Кто ставит лайк?':'Мой профиль',
     '<form id="identity"><p class="info">'+(restore?'Код можно скопировать из своего профиля на другом устройстве.':'Имя и лайки увидят все, у кого есть ссылка. Можно использовать псевдоним.')+'</p>'+
     (restore?'<label for="alias">Код профиля</label><input type="password" required id="alias" autocomplete="off" maxlength="52">':'<label for="alias">Имя в ленте</label><input id="alias" value="'+esc(me.name||'')+'" maxlength="30" placeholder="Например, Саша" autocomplete="nickname" required>')+
@@ -222,7 +241,7 @@ document.addEventListener('submit',async e=>{
    const value=$('alias').value.trim(),add=pendingLike
    if(mode==='restore')await api('restore',{code:value});else await api('profile',{name:value})
    await sync()
-   if(!db.me.id)throw Error('Разреши cookie для сохранения профиля')
+   if(!db.me.id)throw Error(pages?'Не удалось сохранить профиль. Попробуй ещё раз.':'Разреши cookie для сохранения профиля')
    close();if(add)await like(true)
   }
  }catch(err){alertUser(err.message)}finally{btn.disabled=false;btn.innerText=old;loading=false}
@@ -308,7 +327,20 @@ movie.ontimeupdate=movie.onloadedmetadata=progress
 movie.onerror=()=>{desired=false;controls();alertUser('Не удалось загрузить ролик. Нажми на видео для повтора.')}
 document.addEventListener('visibilitychange',()=>{play();if(!document.hidden&&!loading&&!waiting)sync().catch(()=>{})})
 setInterval(()=>{if(current&&!document.hidden&&!waiting&&!loading)sync().catch(()=>{})},12000)
+async function reconnect(){
+ try{await sync()}catch{alertUser('Лайки и рейтинг временно недоступны. Попробуй ещё раз.')}
+}
 async function start(){
- try{await sync(true)}catch{$('loading').innerHTML='Нет связи с сервером. '+button('retry','Повторить')}
+ try{await sync(true);return}catch{}
+ if(pages)try{
+  db.clips=await (await fetch('./clips.json')).json()
+  offline=true
+  const id=new URL(location.href).searchParams.get('v')
+  go(Math.max(0,db.clips.findIndex(c=>c.id===id)),false)
+  $('loading').hidden=true
+  alertUser('Ролики доступны. Восстанавливаем связь с рейтингом…')
+  return
+ }catch{}
+ $('loading').innerHTML='Нет связи с сервером. '+button('retry','Повторить')
 }
 start()

@@ -1,1 +1,15 @@
-{"name":"mechanik-feed","version":"1.0.0","private":true,"type":"module","engines":{"node":">=22.13"},"scripts":{"build":"node scripts/build.mjs","test":"npm run build && node --test tests/*.mjs","dev":"node scripts/dev.mjs"}}
+{
+  "name": "mechanik-feed",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --check web/app.js && node scripts/pages.mjs --check && node --test tests/*.mjs",
+    "dev": "node scripts/dev.mjs",
+    "pages": "node scripts/pages.mjs"
+  }
+}

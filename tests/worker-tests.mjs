@@ -238,3 +238,133 @@ test('Код восстанавливает профиль и лайки, код
   assert.equal(back.headers.get('set-cookie').split(';')[0],cookie)
   assert.equal((await (await req('state')).text()).includes(code),false)
 })
+
+const pagesOrigin = 'https://vladssl.github.io';
+const likePath = '/api/like/' + clip;
+const pagesRoutes = [
+  ['GET', '/api/state'], ['GET', '/api/code'], ['POST', '/api/profile'],
+  ['POST', '/api/restore'], ['PUT', likePath], ['POST', '/api/logout'],
+];
+
+// Even if a proxy forwards a valid Sites cookie and the owner's identity,
+// the Pages client is only entitled to the viewer named by its bearer token.
+async function pagesClient(t) {
+  const DB = database(t);
+  const sites = viewer(DB);
+  const registered = await sites.profile('Ольга');
+  const cookie = registered.headers.get('set-cookie').split(';')[0];
+  const sitesCode = cookie.split('=')[1];
+  const owner = 'owner@example.org';
+  async function request(method, path, {
+    from = pagesOrigin, code, authorization, body, preflight = false,
+  } = {}) {
+    const headers = new Headers({ origin: from, 'sec-fetch-site': 'cross-site' });
+    if (preflight) {
+      headers.set('Access-Control-Request-Method', method);
+      headers.set('Access-Control-Request-Headers', 'authorization, content-type');
+    } else {
+      headers.set('Cookie', cookie);
+      headers.set('oai-authenticated-user-id', 'author');
+      headers.set('oai-authenticated-user-email', owner);
+      if (authorization || code) headers.set('Authorization', authorization || 'Bearer ' + code);
+      if (body !== undefined && !(body instanceof FormData)) {
+        headers.set('Content-Type', 'application/json');
+        body = JSON.stringify(body);
+      }
+    }
+    const req = new Request(origin + path, { method: preflight ? 'OPTIONS' : method, headers, body });
+    const res = await worker.fetch(req, { DB, EDITOR_EMAIL: owner });
+    const allowed = from === pagesOrigin && pagesRoutes.some(([, route]) => route === path);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), allowed ? pagesOrigin : null, path);
+    assert.equal(res.headers.has('Access-Control-Allow-Credentials'), false, path);
+    assert.equal(res.headers.has('Set-Cookie'), false, path);
+    return res;
+  }
+  async function json(method, path, options) {
+    const res = await request(method, path, options);
+    assert.ok(res.ok, method + ' ' + path + ' returned ' + res.status);
+    return res.json();
+  }
+  return { sites, sitesCode, request, json };
+}
+
+test('GitHub Pages разрешает предварительные запросы к API зрителя, включая PUT лайка', async t => {
+  const { request } = await pagesClient(t);
+  for (const [method, path] of pagesRoutes) {
+    const res = await request(method, path, { preflight: true });
+    assert.ok(res.ok, 'OPTIONS ' + path);
+    const list = name => (res.headers.get(name) || '').toLowerCase().split(/\s*,\s*/);
+    assert.ok(list('Access-Control-Allow-Methods').includes(method.toLowerCase()), path);
+    for (const header of ['authorization', 'content-type']) {
+      assert.ok(list('Access-Control-Allow-Headers').includes(header), header + ' ' + path);
+    }
+  }
+});
+
+test('GitHub Pages игнорирует cookie и права автора, принимает только код Bearer', async t => {
+  const { request, json, sites, sitesCode } = await pagesClient(t);
+  for (const authorization of [undefined, 'Basic ' + sitesCode, 'Bearer ' + sitesCode + '0', 'Bearer xyz']) {
+    const state = await json('GET', '/api/state', { authorization });
+    assert.equal(state.me.name, null);
+    assert.equal(state.editor, false);
+    assert.equal((await request('GET', '/api/code', { authorization })).status, 401);
+    assert.equal((await request('PUT', likePath, { authorization, body: { liked: true } })).status, 401);
+  }
+  assert.deepEqual(voters(await sites.state()), []);
+  const first = await json('POST', '/api/profile', { body: { name: 'Илья' } });
+  assert.match(first.code, /^[a-f0-9]{32}$/);
+  assert.notEqual(first.code, sitesCode);
+  const { code } = first;
+  const state = await json('GET', '/api/state', { code });
+  assert.equal(state.me.name, 'Илья');
+  assert.equal(state.editor, false);
+  assert.equal(JSON.stringify(state).includes(code), false);
+  assert.equal((await json('GET', '/api/code', { code })).code, code);
+  const updated = await json('POST', '/api/profile', { code, body: { name: 'Илья К' } });
+  assert.equal(updated.code, code);
+  assert.equal((await sites.state()).me.name, 'Ольга');
+  await json('PUT', likePath, { code, body: { liked: true } });
+  assert.deepEqual(voters(await sites.state()), [state.me.id]);
+  const logout = await request('POST', '/api/logout', { code, body: {} });
+  assert.ok(logout.ok);
+  assert.equal((await json('GET', '/api/state')).me.name, null);
+  const restored = await json('POST', '/api/restore', { body: { code } });
+  assert.equal(restored.code, code);
+  assert.equal(restored.name, 'Илья К');
+  await json('PUT', likePath, { code: restored.code, body: { liked: false } });
+  assert.deepEqual(voters(await sites.state()), []);
+});
+
+test('Профиль и лайки из Sites доступны в GitHub Pages по личному коду', async t => {
+  const { sites, sitesCode, json } = await pagesClient(t);
+  const id = (await sites.state()).me.id;
+  assert.ok((await sites.like(true)).ok);
+  const { code } = await json('POST', '/api/restore', { body: { code: sitesCode } });
+  assert.equal(code, sitesCode);
+  const state = await json('GET', '/api/state', { code });
+  assert.equal(state.me.id, id);
+  assert.deepEqual(voters(state), [id]);
+  await json('PUT', likePath, { code, body: { liked: false } });
+  assert.deepEqual(voters(await sites.state()), []);
+});
+
+test('Загрузка с GitHub Pages запрещена, посторонние источники не получают CORS', async t => {
+  const { request, sites, sitesCode } = await pagesClient(t);
+  const upload = '/api/upload';
+  reject(await request('POST', upload, { preflight: true }));
+  const form = new FormData();
+  form.set('file', new Blob([readFileSync('media/01-citrus.mp4')], { type: 'video/mp4' }), 'clip.mp4');
+  form.set('cover', new Blob([readFileSync('media/01-citrus.jpg')], { type: 'image/jpeg' }), 'cover.jpg');
+  form.set('title', 'Загрузка с другого сайта');
+  form.set('duration', '8');
+  reject(await request('POST', upload, { body: form, code: sitesCode }));
+  for (const from of ['https://vladssl.github.io.invalid', 'https://other.github.io', 'http://vladssl.github.io', 'null']) {
+    for (const [method, path] of pagesRoutes) {
+      reject(await request(method, path, { from, preflight: true }));
+      const body = method === 'GET' ? undefined : { name: 'Анна', liked: true, code: sitesCode };
+      reject(await request(method, path, { from, body, code: sitesCode }));
+    }
+  }
+  assert.equal((await sites.state()).me.name, 'Ольга');
+  assert.deepEqual(voters(await sites.state()), []);
+});
